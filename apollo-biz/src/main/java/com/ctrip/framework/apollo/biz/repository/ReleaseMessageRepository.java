@@ -18,11 +18,14 @@ package com.ctrip.framework.apollo.biz.repository;
 
 import com.ctrip.framework.apollo.biz.entity.ReleaseMessage;
 
+import org.springframework.data.domain.Pageable;
+import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.repository.query.Param;
 
 import java.util.Collection;
+import java.util.Date;
 import java.util.List;
 
 /**
@@ -30,6 +33,8 @@ import java.util.List;
  */
 public interface ReleaseMessageRepository extends JpaRepository<ReleaseMessage, Long> {
   List<ReleaseMessage> findFirst500ByIdGreaterThanOrderByIdAsc(Long id);
+
+  List<ReleaseMessage> findByIdGreaterThanOrderByIdAsc(Long id, Pageable pageable);
 
   ReleaseMessage findTopByOrderByIdDesc();
 
@@ -40,4 +45,8 @@ public interface ReleaseMessageRepository extends JpaRepository<ReleaseMessage, 
   @Query("select message, max(id) as id from ReleaseMessage where message in :messages group by message")
   List<Object[]> findLatestReleaseMessagesGroupByMessages(
       @Param("messages") Collection<String> messages);
+
+  @Modifying
+  @Query("delete from ReleaseMessage where dataChangeLastModifiedTime < :beforeDate")
+  int deleteByDataChangeLastModifiedTimeBefore(@Param("beforeDate") Date beforeDate);
 }

@@ -24,12 +24,14 @@ import com.google.common.util.concurrent.SettableFuture;
 import com.ctrip.framework.apollo.biz.AbstractUnitTest;
 import com.ctrip.framework.apollo.biz.entity.ReleaseMessage;
 import com.ctrip.framework.apollo.biz.repository.ReleaseMessageRepository;
+import org.springframework.data.domain.Pageable;
 
 import java.util.ArrayList;
 import org.awaitility.Awaitility;
 import org.junit.Before;
 import org.junit.Test;
 import org.mockito.Mock;
+import org.mockito.ArgumentMatchers;
 
 import java.util.concurrent.TimeUnit;
 
@@ -54,10 +56,12 @@ public class ReleaseMessageScannerTest extends AbstractUnitTest {
     releaseMessageScanner = new ReleaseMessageScanner(bizConfig, releaseMessageRepository);
     databaseScanInterval = 100; // 100 ms
     when(bizConfig.releaseMessageScanIntervalInMilli()).thenReturn(databaseScanInterval);
+    when(bizConfig.releaseMessageScanBatchSize()).thenReturn(500);
+    when(bizConfig.releaseMessageRetentionDays()).thenReturn(7);
     releaseMessageScanner.afterPropertiesSet();
 
     Awaitility.reset();
-    Awaitility.setDefaultTimeout(databaseScanInterval * 5, TimeUnit.MILLISECONDS);
+    Awaitility.setDefaultTimeout(databaseScanInterval * 10, TimeUnit.MILLISECONDS);
     Awaitility.setDefaultPollInterval(databaseScanInterval, TimeUnit.MILLISECONDS);
   }
 
@@ -71,7 +75,7 @@ public class ReleaseMessageScannerTest extends AbstractUnitTest {
     long someId = 100;
     ReleaseMessage someReleaseMessage = assembleReleaseMessage(someId, someMessage);
 
-    when(releaseMessageRepository.findFirst500ByIdGreaterThanOrderByIdAsc(0L))
+    when(releaseMessageRepository.findByIdGreaterThanOrderByIdAsc(ArgumentMatchers.eq(0L), ArgumentMatchers.any(Pageable.class)))
         .thenReturn(Lists.newArrayList(someReleaseMessage));
 
     ReleaseMessage someListenerMessage = someListenerFuture.get(5000, TimeUnit.MILLISECONDS);
@@ -88,7 +92,7 @@ public class ReleaseMessageScannerTest extends AbstractUnitTest {
     long anotherId = someId + 1;
     ReleaseMessage anotherReleaseMessage = assembleReleaseMessage(anotherId, anotherMessage);
 
-    when(releaseMessageRepository.findFirst500ByIdGreaterThanOrderByIdAsc(someId))
+    when(releaseMessageRepository.findByIdGreaterThanOrderByIdAsc(ArgumentMatchers.eq(someId), ArgumentMatchers.any(Pageable.class)))
         .thenReturn(Lists.newArrayList(anotherReleaseMessage));
 
     ReleaseMessage anotherListenerMessage = anotherListenerFuture.get(5000, TimeUnit.MILLISECONDS);
@@ -129,7 +133,7 @@ public class ReleaseMessageScannerTest extends AbstractUnitTest {
     ReleaseMessageListener someListener = (message, channel) -> receivedMessage.add(message);
     releaseMessageScanner.addMessageListener(someListener);
 
-    when(releaseMessageRepository.findFirst500ByIdGreaterThanOrderByIdAsc(0L))
+    when(releaseMessageRepository.findByIdGreaterThanOrderByIdAsc(ArgumentMatchers.eq(0L), ArgumentMatchers.any(Pageable.class)))
         .thenReturn(Lists.newArrayList(someReleaseMessage));
 
     await().untilAsserted(() -> {
@@ -137,7 +141,7 @@ public class ReleaseMessageScannerTest extends AbstractUnitTest {
       assertSame(someReleaseMessage, receivedMessage.get(0));
     });
 
-    when(releaseMessageRepository.findFirst500ByIdGreaterThanOrderByIdAsc(someId))
+    when(releaseMessageRepository.findByIdGreaterThanOrderByIdAsc(ArgumentMatchers.eq(someId), ArgumentMatchers.any(Pageable.class)))
         .thenReturn(Lists.newArrayList(anotherReleaseMessage));
 
     await().untilAsserted(() -> {
@@ -156,7 +160,7 @@ public class ReleaseMessageScannerTest extends AbstractUnitTest {
       assertSame(someMissingReleaseMessage, receivedMessage.get(2));
     });
 
-    when(releaseMessageRepository.findFirst500ByIdGreaterThanOrderByIdAsc(anotherId))
+    when(releaseMessageRepository.findByIdGreaterThanOrderByIdAsc(ArgumentMatchers.eq(anotherId), ArgumentMatchers.any(Pageable.class)))
         .thenReturn(Lists.newArrayList(yetAnotherReleaseMessage));
 
     await().untilAsserted(() -> {

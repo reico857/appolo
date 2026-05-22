@@ -57,6 +57,8 @@ public class BizConfig extends RefreshableConfig {
   private static final int DEFAULT_RELEASE_MESSAGE_SCAN_INTERVAL_IN_MS = 1000; // 1000ms
   private static final int DEFAULT_RELEASE_MESSAGE_NOTIFICATION_BATCH = 100;
   private static final int DEFAULT_RELEASE_MESSAGE_NOTIFICATION_BATCH_INTERVAL_IN_MILLI = 100;// 100ms
+  private static final int DEFAULT_RELEASE_MESSAGE_SCAN_BATCH_SIZE = 500; // 500
+  private static final int DEFAULT_RELEASE_MESSAGE_RETENTION_DAYS = 7; // 7 days
   private static final int DEFAULT_LONG_POLLING_TIMEOUT = 60; // 60s
   public static final int DEFAULT_RELEASE_HISTORY_RETENTION_SIZE = -1;
 
@@ -249,6 +251,18 @@ public class BizConfig extends RefreshableConfig {
         DEFAULT_RELEASE_MESSAGE_NOTIFICATION_BATCH_INTERVAL_IN_MILLI);
     return checkInt(interval, 10, Integer.MAX_VALUE,
         DEFAULT_RELEASE_MESSAGE_NOTIFICATION_BATCH_INTERVAL_IN_MILLI);
+  }
+
+  public int releaseMessageScanBatchSize() {
+    int batchSize = getIntProperty("apollo.release-message.scan.batch.size",
+        DEFAULT_RELEASE_MESSAGE_SCAN_BATCH_SIZE);
+    return checkInt(batchSize, 1, Integer.MAX_VALUE, DEFAULT_RELEASE_MESSAGE_SCAN_BATCH_SIZE);
+  }
+
+  public int releaseMessageRetentionDays() {
+    int days = getIntProperty("apollo.release-message.retention.days",
+        DEFAULT_RELEASE_MESSAGE_RETENTION_DAYS);
+    return checkInt(days, 1, Integer.MAX_VALUE, DEFAULT_RELEASE_MESSAGE_RETENTION_DAYS);
   }
 
   public boolean isConfigServiceCacheEnabled() {
