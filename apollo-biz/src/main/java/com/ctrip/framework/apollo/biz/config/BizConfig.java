@@ -19,6 +19,7 @@ package com.ctrip.framework.apollo.biz.config;
 import com.ctrip.framework.apollo.biz.service.BizDBPropertySource;
 import com.ctrip.framework.apollo.common.config.RefreshableConfig;
 import com.ctrip.framework.apollo.common.config.RefreshablePropertySource;
+import com.ctrip.framework.apollo.tracer.Tracer;
 import com.google.common.base.Strings;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
@@ -55,6 +56,9 @@ public class BizConfig extends RefreshableConfig {
   private static final int DEFAULT_ACCESS_KEY_AUTH_TIME_DIFF_TOLERANCE = 60; // 60s
   private static final int DEFAULT_RELEASE_MESSAGE_CACHE_SCAN_INTERVAL = 1; // 1s
   private static final int DEFAULT_RELEASE_MESSAGE_SCAN_INTERVAL_IN_MS = 1000; // 1000ms
+  private static final int DEFAULT_RELEASE_MESSAGE_SCAN_BATCH_SIZE = 500;
+  private static final long DEFAULT_RELEASE_MESSAGE_MISSING_MAX_AGE_IN_MILLI =
+      TimeUnit.MINUTES.toMillis(10);
   private static final int DEFAULT_RELEASE_MESSAGE_NOTIFICATION_BATCH = 100;
   private static final int DEFAULT_RELEASE_MESSAGE_NOTIFICATION_BATCH_INTERVAL_IN_MILLI = 100;// 100ms
   private static final int DEFAULT_LONG_POLLING_TIMEOUT = 60; // 60s
@@ -104,8 +108,6 @@ public class BizConfig extends RefreshableConfig {
 
   public long longPollingTimeoutInMilli() {
     int timeout = getIntProperty("long.polling.timeout", DEFAULT_LONG_POLLING_TIMEOUT);
-    // java client's long polling timeout is 90 seconds, so server side long polling timeout must be
-    // less than 90
     timeout = checkInt(timeout, 1, 90, DEFAULT_LONG_POLLING_TIMEOUT);
     return TimeUnit.SECONDS.toMillis(timeout);
   }
@@ -204,7 +206,7 @@ public class BizConfig extends RefreshableConfig {
   }
 
   public int accessKeyAuthTimeDiffTolerance() {
-    int authTimeDiffTolerance = getIntProperty("apollo.access-key.auth-time-diff-tolerance",
+    int authTimeDiffTolerance = getIntProperty("apollo.access-key-auth-time-diff-tolerance",
         DEFAULT_ACCESS_KEY_AUTH_TIME_DIFF_TOLERANCE);
     return checkInt(authTimeDiffTolerance, 1, Integer.MAX_VALUE,
         DEFAULT_ACCESS_KEY_AUTH_TIME_DIFF_TOLERANCE);
@@ -236,6 +238,27 @@ public class BizConfig extends RefreshableConfig {
     int interval =
         getIntProperty("apollo.message-scan.interval", DEFAULT_RELEASE_MESSAGE_SCAN_INTERVAL_IN_MS);
     return checkInt(interval, 100, Integer.MAX_VALUE, DEFAULT_RELEASE_MESSAGE_SCAN_INTERVAL_IN_MS);
+  }
+
+  public int releaseMessageScanBatchSize() {
+    int batchSize = getIntProperty("apollo.release-message.scan.batch.size",
+        DEFAULT_RELEASE_MESSAGE_SCAN_BATCH_SIZE);
+    return checkInt(batchSize, 1, Integer.MAX_VALUE, DEFAULT_RELEASE_MESSAGE_SCAN_BATCH_SIZE);
+  }
+
+  public long releaseMessageMissingMaxAgeInMilli() {
+    try {
+      String value = getValue("apollo.release-message.missing.max-age.in-milli");
+      long maxAge = value == null ? DEFAULT_RELEASE_MESSAGE_MISSING_MAX_AGE_IN_MILLI
+          : Long.parseLong(value);
+      if (maxAge < 1000) {
+        return DEFAULT_RELEASE_MESSAGE_MISSING_MAX_AGE_IN_MILLI;
+      }
+      return maxAge;
+    } catch (Throwable e) {
+      Tracer.logError("Get long property failed.", e);
+      return DEFAULT_RELEASE_MESSAGE_MISSING_MAX_AGE_IN_MILLI;
+    }
   }
 
   public int releaseMessageNotificationBatch() {
@@ -317,5 +340,4 @@ public class BizConfig extends RefreshableConfig {
     }
     return Collections.unmodifiableMap(result);
   }
-
 }

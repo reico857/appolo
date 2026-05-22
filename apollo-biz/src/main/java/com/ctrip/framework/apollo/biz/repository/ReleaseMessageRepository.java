@@ -17,19 +17,22 @@
 package com.ctrip.framework.apollo.biz.repository;
 
 import com.ctrip.framework.apollo.biz.entity.ReleaseMessage;
-
-import org.springframework.data.jpa.repository.Query;
-import org.springframework.data.jpa.repository.JpaRepository;
-import org.springframework.data.repository.query.Param;
-
 import java.util.Collection;
 import java.util.List;
+import org.springframework.data.domain.Pageable;
+import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
 
 /**
  * @author Jason Song(song_s@ctrip.com)
  */
 public interface ReleaseMessageRepository extends JpaRepository<ReleaseMessage, Long> {
   List<ReleaseMessage> findFirst500ByIdGreaterThanOrderByIdAsc(Long id);
+
+  List<ReleaseMessage> findByIdGreaterThanOrderByIdAsc(Long id, Pageable pageable);
+
+  List<ReleaseMessage> findByIdInOrderByIdAsc(Collection<Long> ids);
 
   ReleaseMessage findTopByOrderByIdDesc();
 

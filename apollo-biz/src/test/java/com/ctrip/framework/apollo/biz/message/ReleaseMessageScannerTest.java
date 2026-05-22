@@ -16,32 +16,35 @@
  */
 package com.ctrip.framework.apollo.biz.message;
 
-import com.ctrip.framework.apollo.biz.config.BizConfig;
-import com.google.common.collect.Lists;
-import com.google.common.collect.Sets;
-import com.google.common.util.concurrent.SettableFuture;
-
 import com.ctrip.framework.apollo.biz.AbstractUnitTest;
+import com.ctrip.framework.apollo.biz.config.BizConfig;
 import com.ctrip.framework.apollo.biz.entity.ReleaseMessage;
 import com.ctrip.framework.apollo.biz.repository.ReleaseMessageRepository;
-
+import com.google.common.collect.Lists;
+import com.google.common.util.concurrent.SettableFuture;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.concurrent.TimeUnit;
 import org.awaitility.Awaitility;
 import org.junit.Before;
 import org.junit.Test;
 import org.mockito.Mock;
-
-import java.util.concurrent.TimeUnit;
+import org.springframework.data.domain.Pageable;
 
 import static org.awaitility.Awaitility.await;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertSame;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.when;
 
 /**
  * @author Jason Song(song_s@ctrip.com)
  */
 public class ReleaseMessageScannerTest extends AbstractUnitTest {
+  private static final int DEFAULT_SCAN_BATCH_SIZE = 500;
+  private static final long DEFAULT_MISSING_MAX_AGE_IN_MILLI = 5000;
+
   private ReleaseMessageScanner releaseMessageScanner;
   @Mock
   private ReleaseMessageRepository releaseMessageRepository;
@@ -52,12 +55,15 @@ public class ReleaseMessageScannerTest extends AbstractUnitTest {
   @Before
   public void setUp() throws Exception {
     releaseMessageScanner = new ReleaseMessageScanner(bizConfig, releaseMessageRepository);
-    databaseScanInterval = 100; // 100 ms
+    databaseScanInterval = 100;
     when(bizConfig.releaseMessageScanIntervalInMilli()).thenReturn(databaseScanInterval);
+    when(bizConfig.releaseMessageScanBatchSize()).thenReturn(DEFAULT_SCAN_BATCH_SIZE);
+    when(bizConfig.releaseMessageMissingMaxAgeInMilli())
+        .thenReturn(DEFAULT_MISSING_MAX_AGE_IN_MILLI);
     releaseMessageScanner.afterPropertiesSet();
 
     Awaitility.reset();
-    Awaitility.setDefaultTimeout(databaseScanInterval * 5, TimeUnit.MILLISECONDS);
+    Awaitility.setDefaultTimeout(databaseScanInterval * 20L, TimeUnit.MILLISECONDS);
     Awaitility.setDefaultPollInterval(databaseScanInterval, TimeUnit.MILLISECONDS);
   }
 
@@ -71,7 +77,7 @@ public class ReleaseMessageScannerTest extends AbstractUnitTest {
     long someId = 100;
     ReleaseMessage someReleaseMessage = assembleReleaseMessage(someId, someMessage);
 
-    when(releaseMessageRepository.findFirst500ByIdGreaterThanOrderByIdAsc(0L))
+    when(releaseMessageRepository.findByIdGreaterThanOrderByIdAsc(eq(0L), any(Pageable.class)))
         .thenReturn(Lists.newArrayList(someReleaseMessage));
 
     ReleaseMessage someListenerMessage = someListenerFuture.get(5000, TimeUnit.MILLISECONDS);
@@ -88,7 +94,7 @@ public class ReleaseMessageScannerTest extends AbstractUnitTest {
     long anotherId = someId + 1;
     ReleaseMessage anotherReleaseMessage = assembleReleaseMessage(anotherId, anotherMessage);
 
-    when(releaseMessageRepository.findFirst500ByIdGreaterThanOrderByIdAsc(someId))
+    when(releaseMessageRepository.findByIdGreaterThanOrderByIdAsc(eq(someId), any(Pageable.class)))
         .thenReturn(Lists.newArrayList(anotherReleaseMessage));
 
     ReleaseMessage anotherListenerMessage = anotherListenerFuture.get(5000, TimeUnit.MILLISECONDS);
@@ -98,7 +104,7 @@ public class ReleaseMessageScannerTest extends AbstractUnitTest {
   }
 
   @Test
-  public void testScanMessageWithGapAndNotifyMessageListener() throws Exception {
+  public void testScanMessageWithGapAndNotifyMessageListener() {
     String someMessage = "someMessage";
     long someId = 1;
     ReleaseMessage someReleaseMessage = assembleReleaseMessage(someId, someMessage);
@@ -125,11 +131,10 @@ public class ReleaseMessageScannerTest extends AbstractUnitTest {
         assembleReleaseMessage(yetAnotherId, yetAnotherMessage);
 
     ArrayList<ReleaseMessage> receivedMessage = Lists.newArrayList();
-    SettableFuture<ReleaseMessage> someListenerFuture = SettableFuture.create();
     ReleaseMessageListener someListener = (message, channel) -> receivedMessage.add(message);
     releaseMessageScanner.addMessageListener(someListener);
 
-    when(releaseMessageRepository.findFirst500ByIdGreaterThanOrderByIdAsc(0L))
+    when(releaseMessageRepository.findByIdGreaterThanOrderByIdAsc(eq(0L), any(Pageable.class)))
         .thenReturn(Lists.newArrayList(someReleaseMessage));
 
     await().untilAsserted(() -> {
@@ -137,7 +142,7 @@ public class ReleaseMessageScannerTest extends AbstractUnitTest {
       assertSame(someReleaseMessage, receivedMessage.get(0));
     });
 
-    when(releaseMessageRepository.findFirst500ByIdGreaterThanOrderByIdAsc(someId))
+    when(releaseMessageRepository.findByIdGreaterThanOrderByIdAsc(eq(someId), any(Pageable.class)))
         .thenReturn(Lists.newArrayList(anotherReleaseMessage));
 
     await().untilAsserted(() -> {
@@ -146,7 +151,7 @@ public class ReleaseMessageScannerTest extends AbstractUnitTest {
       assertSame(anotherReleaseMessage, receivedMessage.get(1));
     });
 
-    when(releaseMessageRepository.findAllById(Sets.newHashSet(someMissingId)))
+    when(releaseMessageRepository.findByIdInOrderByIdAsc(Collections.singletonList(someMissingId)))
         .thenReturn(Lists.newArrayList(someMissingReleaseMessage));
 
     await().untilAsserted(() -> {
@@ -156,7 +161,7 @@ public class ReleaseMessageScannerTest extends AbstractUnitTest {
       assertSame(someMissingReleaseMessage, receivedMessage.get(2));
     });
 
-    when(releaseMessageRepository.findFirst500ByIdGreaterThanOrderByIdAsc(anotherId))
+    when(releaseMessageRepository.findByIdGreaterThanOrderByIdAsc(eq(anotherId), any(Pageable.class)))
         .thenReturn(Lists.newArrayList(yetAnotherReleaseMessage));
 
     await().untilAsserted(() -> {
@@ -167,8 +172,9 @@ public class ReleaseMessageScannerTest extends AbstractUnitTest {
       assertSame(yetAnotherReleaseMessage, receivedMessage.get(3));
     });
 
-    when(releaseMessageRepository.findAllById(Sets.newHashSet(anotherMissingId, someRolledBackId)))
-        .thenReturn(Lists.newArrayList(anotherMissingReleaseMessage));
+    when(releaseMessageRepository
+        .findByIdInOrderByIdAsc(Lists.newArrayList(anotherMissingId, someRolledBackId)))
+            .thenReturn(Lists.newArrayList(anotherMissingReleaseMessage));
 
     await().untilAsserted(() -> {
       assertEquals(5, receivedMessage.size());
@@ -177,6 +183,50 @@ public class ReleaseMessageScannerTest extends AbstractUnitTest {
       assertSame(someMissingReleaseMessage, receivedMessage.get(2));
       assertSame(yetAnotherReleaseMessage, receivedMessage.get(3));
       assertSame(anotherMissingReleaseMessage, receivedMessage.get(4));
+    });
+  }
+
+  @Test
+  public void testScanMissingMessageAfterOldCycleWindow() throws Exception {
+    String someMessage = "someMessage";
+    long someId = 1;
+    ReleaseMessage someReleaseMessage = assembleReleaseMessage(someId, someMessage);
+
+    String anotherMessage = "anotherMessage";
+    long anotherId = 3;
+    ReleaseMessage anotherReleaseMessage = assembleReleaseMessage(anotherId, anotherMessage);
+
+    String missingMessage = "missingMessage";
+    long missingId = 2;
+    ReleaseMessage missingReleaseMessage = assembleReleaseMessage(missingId, missingMessage);
+
+    ArrayList<ReleaseMessage> receivedMessage = Lists.newArrayList();
+    ReleaseMessageListener someListener = (message, channel) -> receivedMessage.add(message);
+    releaseMessageScanner.addMessageListener(someListener);
+
+    when(releaseMessageRepository.findByIdGreaterThanOrderByIdAsc(eq(0L), any(Pageable.class)))
+        .thenReturn(Lists.newArrayList(someReleaseMessage));
+    when(releaseMessageRepository.findByIdGreaterThanOrderByIdAsc(eq(someId), any(Pageable.class)))
+        .thenReturn(Lists.newArrayList(anotherReleaseMessage));
+    when(releaseMessageRepository.findByIdInOrderByIdAsc(Collections.singletonList(missingId)))
+        .thenReturn(Collections.emptyList());
+
+    await().untilAsserted(() -> {
+      assertEquals(2, receivedMessage.size());
+      assertSame(someReleaseMessage, receivedMessage.get(0));
+      assertSame(anotherReleaseMessage, receivedMessage.get(1));
+    });
+
+    TimeUnit.MILLISECONDS.sleep(databaseScanInterval * 12L);
+
+    when(releaseMessageRepository.findByIdInOrderByIdAsc(Collections.singletonList(missingId)))
+        .thenReturn(Lists.newArrayList(missingReleaseMessage));
+
+    await().untilAsserted(() -> {
+      assertEquals(3, receivedMessage.size());
+      assertSame(someReleaseMessage, receivedMessage.get(0));
+      assertSame(anotherReleaseMessage, receivedMessage.get(1));
+      assertSame(missingReleaseMessage, receivedMessage.get(2));
     });
   }
 

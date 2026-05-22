@@ -19,6 +19,8 @@ package com.ctrip.framework.apollo.biz.config;
 import com.ctrip.framework.apollo.biz.repository.ServerConfigRepository;
 import com.ctrip.framework.apollo.biz.service.BizDBPropertySource;
 import java.util.Map;
+import java.util.Set;
+import javax.sql.DataSource;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -27,14 +29,10 @@ import org.mockito.junit.MockitoJUnitRunner;
 import org.springframework.core.env.ConfigurableEnvironment;
 import org.springframework.test.util.ReflectionTestUtils;
 
-import javax.sql.DataSource;
-
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.when;
-
-import java.util.Set;
 
 /**
  * @author Jason Song(song_s@ctrip.com)
@@ -83,6 +81,33 @@ public class BizConfigTest {
         .thenReturn(String.valueOf(someBatch));
 
     assertEquals(defaultBatch, bizConfig.releaseMessageNotificationBatch());
+  }
+
+  @Test
+  public void testReleaseMessageScanBatchSize() {
+    int someBatchSize = 2000;
+    when(environment.getProperty("apollo.release-message.scan.batch.size"))
+        .thenReturn(String.valueOf(someBatchSize));
+
+    assertEquals(someBatchSize, bizConfig.releaseMessageScanBatchSize());
+  }
+
+  @Test
+  public void testReleaseMessageMissingMaxAgeInMilli() {
+    long someMaxAge = 30000L;
+    when(environment.getProperty("apollo.release-message.missing.max-age.in-milli"))
+        .thenReturn(String.valueOf(someMaxAge));
+
+    assertEquals(someMaxAge, bizConfig.releaseMessageMissingMaxAgeInMilli());
+  }
+
+  @Test
+  public void testReleaseMessageMissingMaxAgeInMilliFallsBackToDefault() {
+    long defaultMaxAge = 10 * 60 * 1000L;
+    when(environment.getProperty("apollo.release-message.missing.max-age.in-milli"))
+        .thenReturn("100");
+
+    assertEquals(defaultMaxAge, bizConfig.releaseMessageMissingMaxAgeInMilli());
   }
 
   @Test
