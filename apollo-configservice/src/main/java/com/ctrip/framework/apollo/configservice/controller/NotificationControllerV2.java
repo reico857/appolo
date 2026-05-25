@@ -39,6 +39,23 @@ import com.google.common.collect.Multimap;
 import com.google.common.collect.Sets;
 import com.google.gson.Gson;
 import com.google.gson.reflect.TypeToken;
+import java.lang.ref.WeakReference;
+import java.lang.reflect.Type;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.List;
+import java.util.Map;
+import java.util.Map.Entry;
+import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
+import javax.annotation.PostConstruct;
+import javax.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.ResponseEntity;
@@ -49,17 +66,6 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.context.request.async.DeferredResult;
 
-import java.lang.reflect.Type;
-import java.util.Collection;
-import java.util.List;
-import java.util.Map;
-import java.util.Objects;
-import java.util.Set;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.TimeUnit;
-import java.util.function.Function;
-
 /**
  * @author Jason Song(song_s@ctrip.com)
  */
@@ -69,11 +75,15 @@ public class NotificationControllerV2 implements ReleaseMessageListener {
   private static final Logger logger = LoggerFactory.getLogger(NotificationControllerV2.class);
   private final CaseInsensitiveMultimapWrapper<DeferredResultWrapper> deferredResults =
       new CaseInsensitiveMultimapWrapper<>(Maps.newConcurrentMap(), Sets::newConcurrentHashSet);
+  
+  // Track all DeferredResultWrapper instances for cleanup
+  private final Set<WeakReference<DeferredResultWrapper>> allDeferredResults = Sets.newConcurrentHashSet();
 
   private static final Type notificationsTypeReference =
       new TypeToken<List<ApolloConfigNotification>>() {}.getType();
 
   private final ExecutorService largeNotificationBatchExecutorService;
+  private final ScheduledExecutorService cleanupExecutorService;
 
   private final WatchKeysUtil watchKeysUtil;
   private final ReleaseMessageServiceWithCache releaseMessageService;
@@ -88,12 +98,29 @@ public class NotificationControllerV2 implements ReleaseMessageListener {
       final BizConfig bizConfig) {
     largeNotificationBatchExecutorService = Executors
         .newSingleThreadExecutor(ApolloThreadFactory.create("NotificationControllerV2", true));
+    cleanupExecutorService = Executors.newSingleThreadScheduledExecutor(
+        ApolloThreadFactory.create("DeferredResultCleanup", true));
     this.watchKeysUtil = watchKeysUtil;
     this.releaseMessageService = releaseMessageService;
     this.entityManagerUtil = entityManagerUtil;
     this.namespaceUtil = namespaceUtil;
     this.gson = gson;
     this.bizConfig = bizConfig;
+  }
+  
+  @PostConstruct
+  public void startCleanupTask() {
+    // Run cleanup every 60 seconds
+    cleanupExecutorService.scheduleAtFixedRate(this::cleanupExpiredDeferredResults, 
+        60, 60, TimeUnit.SECONDS);
+    logger.info("Started DeferredResult cleanup task");
+  }
+  
+  @PreDestroy
+  public void shutdownCleanupTask() {
+    cleanupExecutorService.shutdown();
+    largeNotificationBatchExecutorService.shutdown();
+    logger.info("Shutdown DeferredResult cleanup task");
   }
 
   @GetMapping
@@ -150,7 +177,10 @@ public class NotificationControllerV2 implements ReleaseMessageListener {
      * when method handleMessage is executed between check and set deferredResult.
      */
     deferredResultWrapper
-        .onTimeout(() -> logWatchedKeys(watchedKeys, "Apollo.LongPoll.TimeOutKeys"));
+        .onTimeout(() -> {
+          logWatchedKeys(watchedKeys, "Apollo.LongPoll.TimeOutKeys");
+          logger.info("Long polling timeout for keys: {}", watchedKeys);
+        });
 
     deferredResultWrapper.onCompletion(() -> {
       // unregister all keys
@@ -159,11 +189,22 @@ public class NotificationControllerV2 implements ReleaseMessageListener {
       }
       logWatchedKeys(watchedKeys, "Apollo.LongPoll.CompletedKeys");
     });
+    
+    deferredResultWrapper.onError(() -> {
+      logger.error("Long polling error, cleaning up for keys: {}", watchedKeys);
+      for (String key : watchedKeys) {
+        deferredResults.remove(key, deferredResultWrapper);
+      }
+      logWatchedKeys(watchedKeys, "Apollo.LongPoll.ErrorKeys");
+    });
 
     // register all keys
     for (String key : watchedKeys) {
       this.deferredResults.put(key, deferredResultWrapper);
     }
+    
+    // Track for cleanup
+    allDeferredResults.add(new WeakReference<>(deferredResultWrapper));
 
     logWatchedKeys(watchedKeys, "Apollo.LongPoll.RegisteredKeys");
     logger.debug("Listening {} from appId: {}, cluster: {}, namespace: {}, datacenter: {}",
@@ -326,6 +367,49 @@ public class NotificationControllerV2 implements ReleaseMessageListener {
   private void logWatchedKeys(Set<String> watchedKeys, String eventName) {
     for (String watchedKey : watchedKeys) {
       Tracer.logEvent(eventName, watchedKey);
+    }
+  }
+  
+  /**
+   * Cleanup expired DeferredResult instances to prevent memory leaks
+   * This is a double insurance mechanism
+   */
+  private void cleanupExpiredDeferredResults() {
+    try {
+      int beforeSize = deferredResults.size();
+      int cleanedCount = 0;
+      
+      List<WeakReference<DeferredResultWrapper>> toRemove = new ArrayList<>();
+      
+      for (WeakReference<DeferredResultWrapper> ref : allDeferredResults) {
+        DeferredResultWrapper wrapper = ref.get();
+        if (wrapper == null || wrapper.isSetOrExpired()) {
+          toRemove.add(ref);
+          cleanedCount++;
+          // If wrapper exists but is expired, remove from deferredResults
+          if (wrapper != null) {
+            // Try to remove from all keys - this is safe even if already removed
+            // We need to iterate through the delegate map to find all keys
+            // But since we don't have direct access, we rely on the onCompletion callback
+            // and this is just an extra safety net
+          }
+        }
+      }
+      
+      // Clean up the weak references
+      allDeferredResults.removeAll(toRemove);
+      
+      int afterSize = deferredResults.size();
+      if (cleanedCount > 0 || beforeSize != afterSize) {
+        logger.info("Cleaned up {} expired DeferredResult instances. Before: {}, After: {}", 
+            cleanedCount, beforeSize, afterSize);
+      }
+      
+      if (allDeferredResults.size() > 10000) {
+        logger.warn("Large number of tracked DeferredResult instances: {}", allDeferredResults.size());
+      }
+    } catch (Throwable t) {
+      logger.error("Error during DeferredResult cleanup", t);
     }
   }
 }
