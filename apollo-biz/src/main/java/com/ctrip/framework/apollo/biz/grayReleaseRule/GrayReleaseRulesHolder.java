@@ -203,6 +203,20 @@ public class GrayReleaseRulesHolder implements ReleaseMessageListener, Initializ
     for (GrayReleaseRule grayReleaseRule : grayReleaseRules) {
       if (grayReleaseRule.getReleaseId() == null || grayReleaseRule.getReleaseId() == 0) {
         // filter rules with no release id, i.e. never released
+        // but if there is an old rule, we should remove it
+        String key = assembleGrayReleaseRuleKey(grayReleaseRule.getAppId(),
+            grayReleaseRule.getClusterName(), grayReleaseRule.getNamespaceName());
+        List<GrayReleaseRuleCache> rules = Lists.newArrayList(grayReleaseRuleCache.get(key));
+        GrayReleaseRuleCache oldRule = null;
+        for (GrayReleaseRuleCache ruleCache : rules) {
+          if (ruleCache.getBranchName().equals(grayReleaseRule.getBranchName())) {
+            oldRule = ruleCache;
+            break;
+          }
+        }
+        if (oldRule != null) {
+          removeCache(key, oldRule);
+        }
         continue;
       }
       String key = assembleGrayReleaseRuleKey(grayReleaseRule.getAppId(),
@@ -224,9 +238,12 @@ public class GrayReleaseRulesHolder implements ReleaseMessageListener, Initializ
 
       // use id comparison to avoid synchronization
       if (oldRule == null || grayReleaseRule.getId() > oldRule.getRuleId()) {
-        addCache(key, transformRuleToRuleCache(grayReleaseRule));
         if (oldRule != null) {
           removeCache(key, oldRule);
+        }
+        // Only add new rule if it's active
+        if (grayReleaseRule.getBranchStatus() == NamespaceBranchStatus.ACTIVE) {
+          addCache(key, transformRuleToRuleCache(grayReleaseRule));
         }
       } else {
         if (oldRule.getBranchStatus() == NamespaceBranchStatus.ACTIVE) {

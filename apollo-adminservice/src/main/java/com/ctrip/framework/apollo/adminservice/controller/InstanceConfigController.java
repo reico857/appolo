@@ -154,9 +154,9 @@ public class InstanceConfigController {
     Map<String, ReleaseDTO> releaseMap = Maps.newHashMap();
 
     for (Release release : otherReleases) {
-      // unset configurations to save space
-      release.setConfigurations(null);
+      // unset configurations to save space - transform to DTO first to avoid modifying entity
       ReleaseDTO releaseDTO = BeanUtils.transform(ReleaseDTO.class, release);
+      releaseDTO.setConfigurations(null);
       releaseMap.put(release.getReleaseKey(), releaseDTO);
     }
 

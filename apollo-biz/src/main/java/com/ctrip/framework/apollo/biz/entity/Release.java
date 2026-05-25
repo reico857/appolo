@@ -60,6 +60,10 @@ public class Release extends BaseEntity {
   @Column(name = "`IsAbandoned`", columnDefinition = "Bit default '0'")
   private boolean isAbandoned;
 
+  public Release() {
+    // JPA requires a no-arg constructor
+  }
+
   public String getReleaseKey() {
     return releaseKey;
   }
@@ -88,30 +92,61 @@ public class Release extends BaseEntity {
     return name;
   }
 
+  /**
+   * WARNING: Release is conceptually immutable once saved to database.
+   * These setters should only be used by JPA during entity loading
+   * and by internal service code when creating new Release instances.
+   * DO NOT modify an already persisted Release entity's key properties.
+   */
+  @Deprecated
   public void setReleaseKey(String releaseKey) {
     this.releaseKey = releaseKey;
   }
 
+  /**
+   * @deprecated See setReleaseKey warning
+   */
+  @Deprecated
   public void setAppId(String appId) {
     this.appId = appId;
   }
 
+  /**
+   * @deprecated See setReleaseKey warning
+   */
+  @Deprecated
   public void setClusterName(String clusterName) {
     this.clusterName = clusterName;
   }
 
+  /**
+   * @deprecated See setReleaseKey warning
+   */
+  @Deprecated
   public void setComment(String comment) {
     this.comment = comment;
   }
 
+  /**
+   * @deprecated See setReleaseKey warning - configurations should never be modified after release
+   */
+  @Deprecated
   public void setConfigurations(String configurations) {
     this.configurations = configurations;
   }
 
+  /**
+   * @deprecated See setReleaseKey warning
+   */
+  @Deprecated
   public void setNamespaceName(String namespaceName) {
     this.namespaceName = namespaceName;
   }
 
+  /**
+   * @deprecated See setReleaseKey warning
+   */
+  @Deprecated
   public void setName(String name) {
     this.name = name;
   }
