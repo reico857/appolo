@@ -37,7 +37,9 @@ import com.ctrip.framework.apollo.biz.repository.ReleaseMessageRepository;
 import com.ctrip.framework.apollo.core.utils.ApolloThreadFactory;
 import com.ctrip.framework.apollo.tracer.Tracer;
 import com.ctrip.framework.apollo.tracer.spi.Transaction;
+import com.google.common.collect.Iterables;
 import com.google.common.collect.Lists;
+import java.util.concurrent.ExecutorService;
 
 /**
  * @author Jason Song(song_s@ctrip.com)
@@ -131,12 +133,21 @@ public class ReleaseMessageScanner implements InitializingBean {
 
   private void scanMissingMessages() {
     Set<Long> missingReleaseMessageIds = missingReleaseMessages.keySet();
-    Iterable<ReleaseMessage> releaseMessages =
-        releaseMessageRepository.findAllById(missingReleaseMessageIds);
+    if (CollectionUtils.isEmpty(missingReleaseMessageIds)) {
+      return;
+    }
+    
+    // Partition to avoid huge IN clause
+    List<ReleaseMessage> releaseMessages = Lists.newArrayList();
+    for (List<Long> partition : Iterables.partition(missingReleaseMessageIds, 500)) {
+      releaseMessages.addAll(releaseMessageRepository.findAllById(partition));
+    }
+    
     fireMessageScanned(releaseMessages);
     releaseMessages.forEach(releaseMessage -> {
       missingReleaseMessageIds.remove(releaseMessage.getId());
     });
+    
     growAndCleanMissingMessages();
   }
 
@@ -156,8 +167,13 @@ public class ReleaseMessageScanner implements InitializingBean {
     for (ReleaseMessage message : messages) {
       long currentId = message.getId();
       if (currentId - startId > 1) {
-        for (long i = startId + 1; i < currentId; i++) {
-          missingReleaseMessages.putIfAbsent(i, 1);
+        // Protect against huge ID gaps (e.g., auto_increment jumps)
+        if (currentId - startId > 10000) {
+          logger.warn("Huge ID gap detected: startId={}, currentId={}, gap={}. Ignoring missing IDs.", startId, currentId, currentId - startId);
+        } else {
+          for (long i = startId + 1; i < currentId; i++) {
+            missingReleaseMessages.putIfAbsent(i, 1);
+          }
         }
       }
       startId = currentId;
