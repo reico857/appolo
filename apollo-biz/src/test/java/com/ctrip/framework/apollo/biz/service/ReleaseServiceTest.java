@@ -22,11 +22,20 @@ import com.google.common.collect.Sets;
 import com.ctrip.framework.apollo.biz.AbstractUnitTest;
 import com.ctrip.framework.apollo.biz.MockBeanFactory;
 import com.ctrip.framework.apollo.biz.entity.Release;
+import com.ctrip.framework.apollo.biz.repository.NamespaceRepository;
 import com.ctrip.framework.apollo.biz.repository.ReleaseRepository;
 import com.ctrip.framework.apollo.common.exception.BadRequestException;
 
+import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
@@ -34,11 +43,8 @@ import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.springframework.data.domain.PageRequest;
 
-import java.util.Arrays;
-import java.util.List;
-import java.util.Set;
-
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
@@ -49,6 +55,8 @@ public class ReleaseServiceTest extends AbstractUnitTest {
 
   @Mock
   private ReleaseRepository releaseRepository;
+  @Mock
+  private NamespaceRepository namespaceRepository;
   @Mock
   private NamespaceService namespaceService;
   @Mock
@@ -157,6 +165,39 @@ public class ReleaseServiceTest extends AbstractUnitTest {
   }
 
   @Test
+  @SuppressWarnings("unchecked")
+  public void testCalculateChildNamespaceToPublishConfigurationShouldKeepGrayDeletedKeys()
+      throws Exception {
+    Method method = ReleaseService.class.getDeclaredMethod(
+        "calculateChildNamespaceToPublishConfiguration", Map.class, Map.class, Map.class,
+        Collection.class, Collection.class);
+    method.setAccessible(true);
+
+    Map<String, String> parentOldConfiguration = new LinkedHashMap<>();
+    parentOldConfiguration.put("k1", "v1");
+    parentOldConfiguration.put("k2", "v2");
+    parentOldConfiguration.put("k3", "v3");
+
+    Map<String, String> parentNewConfiguration = new LinkedHashMap<>();
+    parentNewConfiguration.put("k1", "v1-new");
+    parentNewConfiguration.put("k2", "v2");
+    parentNewConfiguration.put("k3", "v3");
+
+    Map<String, String> childLatestConfiguration = new LinkedHashMap<>();
+    childLatestConfiguration.put("k1", "v1");
+    childLatestConfiguration.put("k3", "v3");
+
+    Map<String, String> result = (Map<String, String>) method.invoke(releaseService,
+        parentOldConfiguration, parentNewConfiguration, childLatestConfiguration,
+        Collections.emptyList(), Collections.singleton("k2"));
+
+    assertEquals(2, result.size());
+    assertEquals("v1-new", result.get("k1"));
+    assertEquals("v3", result.get("k3"));
+    assertFalse(result.containsKey("k2"));
+  }
+
+  @Test
   public void testFindRelease() throws Exception {
     String someAppId = "1";
     String someClusterName = "someClusterName";
@@ -237,6 +278,5 @@ public class ReleaseServiceTest extends AbstractUnitTest {
 
     assertEquals(someReleases, result);
   }
-
 
 }

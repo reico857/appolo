@@ -19,12 +19,16 @@ package com.ctrip.framework.apollo.biz.repository;
 import com.ctrip.framework.apollo.biz.entity.Namespace;
 
 import org.springframework.data.domain.Pageable;
+import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.repository.query.Param;
 
 import java.util.List;
 import java.util.Set;
+
+import jakarta.persistence.LockModeType;
 
 public interface NamespaceRepository extends JpaRepository<Namespace, Long> {
 
@@ -32,6 +36,10 @@ public interface NamespaceRepository extends JpaRepository<Namespace, Long> {
 
   Namespace findByAppIdAndClusterNameAndNamespaceName(String appId, String clusterName,
       String namespaceName);
+
+  @Lock(LockModeType.PESSIMISTIC_WRITE)
+  @Query("select namespace from Namespace namespace where namespace.id = :id")
+  Namespace findByIdForUpdate(@Param("id") long id);
 
   @Modifying
   @Query("update Namespace set isDeleted = true, "
