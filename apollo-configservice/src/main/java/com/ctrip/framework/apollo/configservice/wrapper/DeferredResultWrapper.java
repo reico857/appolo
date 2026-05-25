@@ -20,14 +20,17 @@ import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 
 import com.ctrip.framework.apollo.core.dto.ApolloConfigNotification;
+import com.ctrip.framework.apollo.core.dto.ApolloNotificationMessages;
 
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.lang.NonNull;
+import org.springframework.util.CollectionUtils;
 import org.springframework.web.context.request.async.DeferredResult;
 
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
 
 /**
  * @author Jason Song(song_s@ctrip.com)
@@ -36,12 +39,15 @@ public class DeferredResultWrapper implements Comparable<DeferredResultWrapper> 
   private static final ResponseEntity<List<ApolloConfigNotification>> NOT_MODIFIED_RESPONSE_LIST =
       new ResponseEntity<>(HttpStatus.NOT_MODIFIED);
 
+  private final long createTimeInMilli;
+  private final long timeoutInMilli;
+  private final DeferredResult<ResponseEntity<List<ApolloConfigNotification>>> result;
   private Map<String, String> normalizedNamespaceNameToOriginalNamespaceName;
-  private DeferredResult<ResponseEntity<List<ApolloConfigNotification>>> result;
-
 
   public DeferredResultWrapper(long timeoutInMilli) {
-    result = new DeferredResult<>(timeoutInMilli, NOT_MODIFIED_RESPONSE_LIST);
+    this.createTimeInMilli = System.currentTimeMillis();
+    this.timeoutInMilli = timeoutInMilli;
+    this.result = new DeferredResult<>(timeoutInMilli, NOT_MODIFIED_RESPONSE_LIST);
   }
 
   public void recordNamespaceNameNormalizedResult(String originalNamespaceName,
@@ -53,7 +59,6 @@ public class DeferredResultWrapper implements Comparable<DeferredResultWrapper> 
         originalNamespaceName);
   }
 
-
   public void onTimeout(Runnable timeoutCallback) {
     result.onTimeout(timeoutCallback);
   }
@@ -62,24 +67,28 @@ public class DeferredResultWrapper implements Comparable<DeferredResultWrapper> 
     result.onCompletion(completionCallback);
   }
 
-
-  public void setResult(ApolloConfigNotification notification) {
-    setResult(Lists.newArrayList(notification));
+  public void onError(Consumer<Throwable> errorCallback) {
+    result.onError(errorCallback);
   }
 
-  /**
-   * The namespace name is used as a key in client side, so we have to return the original one instead of the correct one
-   */
-  public void setResult(List<ApolloConfigNotification> notifications) {
-    if (normalizedNamespaceNameToOriginalNamespaceName != null) {
-      notifications.stream()
-          .filter(notification -> normalizedNamespaceNameToOriginalNamespaceName
-              .containsKey(notification.getNamespaceName()))
-          .forEach(notification -> notification.setNamespaceName(
-              normalizedNamespaceNameToOriginalNamespaceName.get(notification.getNamespaceName())));
-    }
+  public boolean setResult(ApolloConfigNotification notification) {
+    return setResult(Lists.newArrayList(notification));
+  }
 
-    result.setResult(new ResponseEntity<>(notifications, HttpStatus.OK));
+  public boolean setResult(List<ApolloConfigNotification> notifications) {
+    return result.setResult(new ResponseEntity<>(copyNotifications(notifications), HttpStatus.OK));
+  }
+
+  public boolean setNotModified() {
+    return result.setResult(NOT_MODIFIED_RESPONSE_LIST);
+  }
+
+  public boolean isDone() {
+    return result.isSetOrExpired();
+  }
+
+  public boolean isExpired(long currentTimeInMilli, long gracePeriodInMilli) {
+    return currentTimeInMilli - createTimeInMilli >= timeoutInMilli + gracePeriodInMilli;
   }
 
   public DeferredResult<ResponseEntity<List<ApolloConfigNotification>>> getResult() {
@@ -89,5 +98,34 @@ public class DeferredResultWrapper implements Comparable<DeferredResultWrapper> 
   @Override
   public int compareTo(@NonNull DeferredResultWrapper deferredResultWrapper) {
     return Integer.compare(this.hashCode(), deferredResultWrapper.hashCode());
+  }
+
+  private List<ApolloConfigNotification> copyNotifications(
+      List<ApolloConfigNotification> notifications) {
+    if (CollectionUtils.isEmpty(notifications)) {
+      return notifications;
+    }
+
+    List<ApolloConfigNotification> copiedNotifications =
+        Lists.newArrayListWithCapacity(notifications.size());
+
+    for (ApolloConfigNotification notification : notifications) {
+      ApolloConfigNotification copiedNotification =
+          new ApolloConfigNotification(notification.getNamespaceName(),
+              notification.getNotificationId());
+      ApolloNotificationMessages messages = notification.getMessages();
+      if (messages != null && messages.getDetails() != null) {
+        messages.getDetails().forEach(copiedNotification::addMessage);
+      }
+      if (normalizedNamespaceNameToOriginalNamespaceName != null
+          && normalizedNamespaceNameToOriginalNamespaceName
+          .containsKey(copiedNotification.getNamespaceName())) {
+        copiedNotification.setNamespaceName(
+            normalizedNamespaceNameToOriginalNamespaceName.get(copiedNotification.getNamespaceName()));
+      }
+      copiedNotifications.add(copiedNotification);
+    }
+
+    return copiedNotifications;
   }
 }

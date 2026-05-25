@@ -57,6 +57,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 
@@ -67,13 +68,18 @@ import java.util.function.Function;
 @RequestMapping("/notifications/v2")
 public class NotificationControllerV2 implements ReleaseMessageListener {
   private static final Logger logger = LoggerFactory.getLogger(NotificationControllerV2.class);
+  private static final long LONG_POLLING_CLEANUP_INTERVAL_IN_MILLI = 1000;
+  private static final long LONG_POLLING_CLEANUP_GRACE_IN_MILLI = 10000;
   private final CaseInsensitiveMultimapWrapper<DeferredResultWrapper> deferredResults =
       new CaseInsensitiveMultimapWrapper<>(Maps.newConcurrentMap(), Sets::newConcurrentHashSet);
+  private final Map<DeferredResultWrapper, Set<String>> activeDeferredResults =
+      Maps.newConcurrentMap();
 
   private static final Type notificationsTypeReference =
       new TypeToken<List<ApolloConfigNotification>>() {}.getType();
 
   private final ExecutorService largeNotificationBatchExecutorService;
+  private final ScheduledExecutorService longPollingCleanupExecutorService;
 
   private final WatchKeysUtil watchKeysUtil;
   private final ReleaseMessageServiceWithCache releaseMessageService;
@@ -86,14 +92,24 @@ public class NotificationControllerV2 implements ReleaseMessageListener {
       final ReleaseMessageServiceWithCache releaseMessageService,
       final EntityManagerUtil entityManagerUtil, final NamespaceUtil namespaceUtil, final Gson gson,
       final BizConfig bizConfig) {
-    largeNotificationBatchExecutorService = Executors
-        .newSingleThreadExecutor(ApolloThreadFactory.create("NotificationControllerV2", true));
+    int notificationExecutorThreads = Math.max(2,
+        Math.min(Runtime.getRuntime().availableProcessors(), 4));
+    largeNotificationBatchExecutorService = Executors.newFixedThreadPool(
+        notificationExecutorThreads,
+        ApolloThreadFactory.create("NotificationControllerV2", true));
+    longPollingCleanupExecutorService = Executors.newScheduledThreadPool(1,
+        ApolloThreadFactory.create("NotificationControllerV2Cleanup", true));
     this.watchKeysUtil = watchKeysUtil;
     this.releaseMessageService = releaseMessageService;
     this.entityManagerUtil = entityManagerUtil;
     this.namespaceUtil = namespaceUtil;
     this.gson = gson;
     this.bizConfig = bizConfig;
+    longPollingCleanupExecutorService.scheduleWithFixedDelay(
+        this::cleanCompletedDeferredResultsSafely,
+        LONG_POLLING_CLEANUP_INTERVAL_IN_MILLI,
+        LONG_POLLING_CLEANUP_INTERVAL_IN_MILLI,
+        TimeUnit.MILLISECONDS);
   }
 
   @GetMapping
@@ -144,23 +160,26 @@ public class NotificationControllerV2 implements ReleaseMessageListener {
 
     Set<String> watchedKeys = Sets.newHashSet(watchedKeysMap.values());
 
-    /**
-     * 1、set deferredResult before the check, for avoid more waiting
-     * If the check before setting deferredResult,it may receive a notification the next time
-     * when method handleMessage is executed between check and set deferredResult.
-     */
-    deferredResultWrapper
-        .onTimeout(() -> logWatchedKeys(watchedKeys, "Apollo.LongPoll.TimeOutKeys"));
-
-    deferredResultWrapper.onCompletion(() -> {
-      // unregister all keys
-      for (String key : watchedKeys) {
-        deferredResults.remove(key, deferredResultWrapper);
-      }
-      logWatchedKeys(watchedKeys, "Apollo.LongPoll.CompletedKeys");
+    deferredResultWrapper.onTimeout(() -> {
+      logWatchedKeys(watchedKeys, "Apollo.LongPoll.TimeOutKeys");
+      deferredResultWrapper.setNotModified();
     });
 
-    // register all keys
+    deferredResultWrapper.onCompletion(
+        () -> unregisterDeferredResult(deferredResultWrapper, watchedKeys,
+            "Apollo.LongPoll.CompletedKeys"));
+
+    deferredResultWrapper.onError(throwable -> {
+      Tracer.logError(throwable);
+      logger.error(
+          "Long polling request failed, appId: {}, cluster: {}, namespaces: {}, datacenter: {}",
+          appId, cluster, namespaces, dataCenter, throwable);
+      deferredResultWrapper.setNotModified();
+      unregisterDeferredResult(deferredResultWrapper, watchedKeys, "Apollo.LongPoll.ErrorKeys");
+    });
+
+    activeDeferredResults.put(deferredResultWrapper, watchedKeys);
+
     for (String key : watchedKeys) {
       this.deferredResults.put(key, deferredResultWrapper);
     }
@@ -169,19 +188,13 @@ public class NotificationControllerV2 implements ReleaseMessageListener {
     logger.debug("Listening {} from appId: {}, cluster: {}, namespace: {}, datacenter: {}",
         watchedKeys, appId, cluster, namespaces, dataCenter);
 
-    /**
-     * 2、check new release
-     */
-    List<ReleaseMessage> latestReleaseMessages =
-        releaseMessageService.findLatestReleaseMessagesGroupByMessages(watchedKeys);
-
-    /**
-     * Manually close the entity manager.
-     * Since for async request, Spring won't do so until the request is finished,
-     * which is unacceptable since we are doing long polling - means the db connection would be hold
-     * for a very long time
-     */
-    entityManagerUtil.closeEntityManager();
+    List<ReleaseMessage> latestReleaseMessages;
+    try {
+      latestReleaseMessages =
+          releaseMessageService.findLatestReleaseMessagesGroupByMessages(watchedKeys);
+    } finally {
+      entityManagerUtil.closeEntityManager();
+    }
 
     List<ApolloConfigNotification> newNotifications = getApolloConfigNotifications(namespaces,
         clientSideNotifications, watchedKeysMap, latestReleaseMessages);
@@ -200,17 +213,10 @@ public class NotificationControllerV2 implements ReleaseMessageListener {
       if (Strings.isNullOrEmpty(notification.getNamespaceName())) {
         continue;
       }
-      // strip out .properties suffix
       String originalNamespace = namespaceUtil.filterNamespaceName(notification.getNamespaceName());
       notification.setNamespaceName(originalNamespace);
-      // fix the character case issue, such as FX.apollo <-> fx.apollo
       String normalizedNamespace = namespaceUtil.normalizeNamespace(appId, originalNamespace);
 
-      // in case client side namespace name has character case issue and has difference notification
-      // ids
-      // such as FX.apollo = 1 but fx.apollo = 2, we should let FX.apollo have the chance to update
-      // its notification id
-      // which means we should record FX.apollo = 1 here and ignore fx.apollo = 2
       if (filteredNotifications.containsKey(normalizedNamespace) && filteredNotifications
           .get(normalizedNamespace).getNotificationId() < notification.getNotificationId()) {
         continue;
@@ -275,40 +281,129 @@ public class NotificationControllerV2 implements ReleaseMessageListener {
       return;
     }
 
-    // create a new list to avoid ConcurrentModificationException
     List<DeferredResultWrapper> results = Lists.newArrayList(deferredResults.get(content));
 
     ApolloConfigNotification configNotification =
         new ApolloConfigNotification(changedNamespace, message.getId());
     configNotification.addMessage(content, message.getId());
 
-    // do async notification if too many clients
     if (results.size() > bizConfig.releaseMessageNotificationBatch()) {
-      largeNotificationBatchExecutorService.submit(() -> {
-        logger.debug("Async notify {} clients for key {} with batch {}", results.size(), content,
-            bizConfig.releaseMessageNotificationBatch());
-        for (int i = 0; i < results.size(); i++) {
-          if (i > 0 && i % bizConfig.releaseMessageNotificationBatch() == 0) {
-            try {
-              TimeUnit.MILLISECONDS
-                  .sleep(bizConfig.releaseMessageNotificationBatchIntervalInMilli());
-            } catch (InterruptedException e) {
-              // ignore
-            }
-          }
-          logger.debug("Async notify {}", results.get(i));
-          results.get(i).setResult(configNotification);
-        }
-      });
+      try {
+        largeNotificationBatchExecutorService.submit(
+            () -> notifyDeferredResultsInBatches(results, content, configNotification));
+      } catch (RuntimeException ex) {
+        Tracer.logError(ex);
+        logger.error("Async long polling notification submission failed for key {}", content, ex);
+        notifyDeferredResults(results, content, configNotification);
+      }
       return;
     }
 
     logger.debug("Notify {} clients for key {}", results.size(), content);
-
-    for (DeferredResultWrapper result : results) {
-      result.setResult(configNotification);
-    }
+    notifyDeferredResults(results, content, configNotification);
     logger.debug("Notification completed");
+  }
+
+  private void notifyDeferredResultsInBatches(List<DeferredResultWrapper> results, String content,
+      ApolloConfigNotification configNotification) {
+    try {
+      logger.debug("Async notify {} clients for key {} with batch {}", results.size(), content,
+          bizConfig.releaseMessageNotificationBatch());
+      for (int i = 0; i < results.size(); i++) {
+        if (i > 0 && i % bizConfig.releaseMessageNotificationBatch() == 0) {
+          TimeUnit.MILLISECONDS.sleep(bizConfig.releaseMessageNotificationBatchIntervalInMilli());
+        }
+        notifyDeferredResult(results.get(i), content, configNotification);
+      }
+    } catch (InterruptedException ex) {
+      Thread.currentThread().interrupt();
+      Tracer.logError(ex);
+      logger.error("Async long polling notification interrupted for key {}", content, ex);
+      notifyPendingDeferredResults(results, content, configNotification);
+    } catch (Throwable ex) {
+      Tracer.logError(ex);
+      logger.error("Async long polling notification failed for key {}", content, ex);
+      notifyPendingDeferredResults(results, content, configNotification);
+    }
+  }
+
+  private void notifyDeferredResults(List<DeferredResultWrapper> results, String content,
+      ApolloConfigNotification configNotification) {
+    for (DeferredResultWrapper result : results) {
+      notifyDeferredResult(result, content, configNotification);
+    }
+  }
+
+  private void notifyPendingDeferredResults(List<DeferredResultWrapper> results, String content,
+      ApolloConfigNotification configNotification) {
+    for (DeferredResultWrapper result : results) {
+      if (result.isDone()) {
+        continue;
+      }
+      notifyDeferredResult(result, content, configNotification);
+    }
+  }
+
+  private void notifyDeferredResult(DeferredResultWrapper deferredResultWrapper, String content,
+      ApolloConfigNotification configNotification) {
+    if (deferredResultWrapper.isDone()) {
+      return;
+    }
+
+    try {
+      deferredResultWrapper.setResult(configNotification);
+    } catch (Throwable ex) {
+      Tracer.logError(ex);
+      logger.error("Long polling notification failed for key {}", content, ex);
+      deferredResultWrapper.setNotModified();
+    }
+  }
+
+  private void cleanCompletedDeferredResultsSafely() {
+    try {
+      cleanCompletedDeferredResults();
+    } catch (Throwable ex) {
+      Tracer.logError(ex);
+      logger.error("Long polling cleanup failed", ex);
+    }
+  }
+
+  private void cleanCompletedDeferredResults() {
+    long currentTimeInMilli = System.currentTimeMillis();
+    for (Map.Entry<DeferredResultWrapper, Set<String>> entry :
+        Lists.newArrayList(activeDeferredResults.entrySet())) {
+      DeferredResultWrapper deferredResultWrapper = entry.getKey();
+      Set<String> watchedKeys = entry.getValue();
+
+      if (deferredResultWrapper.isDone()) {
+        unregisterDeferredResult(deferredResultWrapper, watchedKeys,
+            "Apollo.LongPoll.CompletedKeys");
+        continue;
+      }
+
+      if (!deferredResultWrapper.isExpired(currentTimeInMilli,
+          LONG_POLLING_CLEANUP_GRACE_IN_MILLI)) {
+        continue;
+      }
+
+      logger.warn("Force releasing stale long polling request for keys {}", watchedKeys);
+      logWatchedKeys(watchedKeys, "Apollo.LongPoll.FallbackKeys");
+      deferredResultWrapper.setNotModified();
+      unregisterDeferredResult(deferredResultWrapper, watchedKeys, "Apollo.LongPoll.FallbackKeys");
+    }
+  }
+
+  private void unregisterDeferredResult(DeferredResultWrapper deferredResultWrapper,
+      Set<String> watchedKeys, String eventName) {
+    Set<String> activeWatchedKeys = activeDeferredResults.remove(deferredResultWrapper);
+    if (activeWatchedKeys == null) {
+      return;
+    }
+
+    for (String key : activeWatchedKeys) {
+      deferredResults.remove(key, deferredResultWrapper);
+    }
+    logWatchedKeys(watchedKeys, eventName);
   }
 
   private static final Function<String, String> retrieveNamespaceFromReleaseMessage =

@@ -46,7 +46,9 @@ import org.springframework.web.context.request.async.DeferredResult;
 
 import java.util.Collection;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
 import static org.awaitility.Awaitility.await;
@@ -81,6 +83,7 @@ public class NotificationControllerV2Test {
   private Gson gson;
 
   private CaseInsensitiveMultimapWrapper<DeferredResultWrapper> deferredResults;
+  private Map<DeferredResultWrapper, Set<String>> activeDeferredResults;
 
   @Before
   public void setUp() throws Exception {
@@ -88,6 +91,7 @@ public class NotificationControllerV2Test {
     controller = new NotificationControllerV2(watchKeysUtil, releaseMessageService,
         entityManagerUtil, namespaceUtil, gson, bizConfig);
 
+    when(bizConfig.longPollingTimeoutInMilli()).thenReturn(TimeUnit.SECONDS.toMillis(60));
     when(bizConfig.releaseMessageNotificationBatch()).thenReturn(100);
     when(bizConfig.releaseMessageNotificationBatchIntervalInMilli()).thenReturn(5);
 
@@ -109,6 +113,8 @@ public class NotificationControllerV2Test {
 
     deferredResults = (CaseInsensitiveMultimapWrapper<DeferredResultWrapper>) ReflectionTestUtils
         .getField(controller, "deferredResults");
+    activeDeferredResults = (Map<DeferredResultWrapper, Set<String>>) ReflectionTestUtils
+        .getField(controller, "activeDeferredResults");
   }
 
   @Test
@@ -332,10 +338,8 @@ public class NotificationControllerV2Test {
 
     controller.handleMessage(someReleaseMessage, Topics.APOLLO_RELEASE_TOPIC);
 
-    // in batch mode, at most one of them should have result
     assertFalse(deferredResult.hasResult() && anotherDeferredResult.hasResult());
 
-    // now both of them should have result
     await().atMost(someBatchInterval * 500, TimeUnit.MILLISECONDS).untilAsserted(
         () -> assertTrue(deferredResult.hasResult() && anotherDeferredResult.hasResult()));
   }
@@ -387,6 +391,77 @@ public class NotificationControllerV2Test {
     assertEquals(1, notificationMessages.getDetails().size());
     assertEquals(someId, notificationMessages.get(someMessage).longValue());
 
+  }
+
+  @Test
+  public void testPollNotificationTimeoutReleasesDeferredResults() throws Exception {
+    String someWatchKey = "someKey";
+    Multimap<String, String> watchKeysMap =
+        assembleMultiMap(defaultNamespace, Lists.newArrayList(someWatchKey));
+    String notificationAsString =
+        transformApolloConfigNotificationsToString(defaultNamespace, someNotificationId);
+
+    when(bizConfig.longPollingTimeoutInMilli()).thenReturn(10L);
+    when(watchKeysUtil.assembleAllWatchKeys(someAppId, someCluster,
+        Sets.newHashSet(defaultNamespace), someDataCenter)).thenReturn(watchKeysMap);
+
+    DeferredResult<ResponseEntity<List<ApolloConfigNotification>>> deferredResult =
+        controller.pollNotification(someAppId, someCluster, notificationAsString, someDataCenter,
+            someClientIp);
+
+    await().atMost(2, TimeUnit.SECONDS).untilAsserted(() -> {
+      assertTrue(deferredResult.hasResult());
+      ResponseEntity<List<ApolloConfigNotification>> response =
+          (ResponseEntity<List<ApolloConfigNotification>>) deferredResult.getResult();
+      assertEquals(HttpStatus.NOT_MODIFIED, response.getStatusCode());
+      assertEquals(0, deferredResults.size());
+      assertEquals(0, activeDeferredResults.size());
+    });
+  }
+
+  @Test
+  public void testCleanCompletedDeferredResultsForceReleasesStaleRequest() {
+    String someWatchKey = "someKey";
+    DeferredResultWrapper deferredResultWrapper = new DeferredResultWrapper(1L);
+    Set<String> watchedKeys = Sets.newHashSet(someWatchKey);
+
+    ReflectionTestUtils.setField(deferredResultWrapper, "createTimeInMilli",
+        System.currentTimeMillis() - TimeUnit.SECONDS.toMillis(30));
+
+    activeDeferredResults.put(deferredResultWrapper, watchedKeys);
+    deferredResults.put(someWatchKey, deferredResultWrapper);
+
+    ReflectionTestUtils.invokeMethod(controller, "cleanCompletedDeferredResults");
+
+    ResponseEntity<List<ApolloConfigNotification>> response =
+        (ResponseEntity<List<ApolloConfigNotification>>) deferredResultWrapper.getResult().getResult();
+    assertEquals(HttpStatus.NOT_MODIFIED, response.getStatusCode());
+    assertEquals(0, deferredResults.size());
+    assertEquals(0, activeDeferredResults.size());
+  }
+
+  @Test
+  public void testPollNotificationClosesEntityManagerWhenReleaseLookupFails() {
+    String someWatchKey = "someKey";
+    Multimap<String, String> watchKeysMap =
+        assembleMultiMap(defaultNamespace, Lists.newArrayList(someWatchKey));
+    String notificationAsString =
+        transformApolloConfigNotificationsToString(defaultNamespace, someNotificationId);
+
+    when(watchKeysUtil.assembleAllWatchKeys(someAppId, someCluster,
+        Sets.newHashSet(defaultNamespace), someDataCenter)).thenReturn(watchKeysMap);
+    when(releaseMessageService.findLatestReleaseMessagesGroupByMessages(Sets.newHashSet(someWatchKey)))
+        .thenThrow(new RuntimeException("release lookup failed"));
+
+    try {
+      controller.pollNotification(someAppId, someCluster, notificationAsString, someDataCenter,
+          someClientIp);
+      fail();
+    } catch (RuntimeException ex) {
+      assertEquals("release lookup failed", ex.getMessage());
+    }
+
+    verify(entityManagerUtil, times(1)).closeEntityManager();
   }
 
   private String transformApolloConfigNotificationsToString(String namespace, long notificationId) {
