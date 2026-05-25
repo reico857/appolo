@@ -160,6 +160,8 @@ public class NamespaceBranchService {
 
     grayReleaseRuleRepository.delete(oldRules);
 
+    grayReleaseRuleRepository.flush();
+
     return newRules;
   }
 

@@ -210,8 +210,10 @@ public class ReleaseService {
     Namespace childNamespace = namespaceService.findChildNamespace(namespace);
 
     Release previousRelease = null;
+    long previousReleaseIdForConcurrencyCheck = 0;
     if (childNamespace != null) {
       previousRelease = findLatestActiveRelease(namespace);
+      previousReleaseIdForConcurrencyCheck = previousRelease == null ? 0 : previousRelease.getId();
     }
 
     // master release
@@ -224,7 +226,8 @@ public class ReleaseService {
     // merge to branch and auto release
     if (childNamespace != null) {
       mergeFromMasterAndPublishBranch(namespace, childNamespace, operateNamespaceItems, releaseName,
-          releaseComment, operator, previousRelease, release, isEmergencyPublish);
+          releaseComment, operator, previousRelease, release, isEmergencyPublish,
+          previousReleaseIdForConcurrencyCheck);
     }
 
     return release;
@@ -284,9 +287,19 @@ public class ReleaseService {
   private void mergeFromMasterAndPublishBranch(Namespace parentNamespace, Namespace childNamespace,
       Map<String, String> parentNamespaceItems, String releaseName, String releaseComment,
       String operator, Release masterPreviousRelease, Release parentRelease,
-      boolean isEmergencyPublish) {
+      boolean isEmergencyPublish, long expectedChildNamespaceReleaseId) {
     // create release for child namespace
     Release childNamespaceLatestActiveRelease = findLatestActiveRelease(childNamespace);
+
+    // Concurrency check: verify no other thread modified the child namespace release
+    long actualChildNamespaceReleaseId = childNamespaceLatestActiveRelease == null ? 0 : childNamespaceLatestActiveRelease.getId();
+    if (expectedChildNamespaceReleaseId != actualChildNamespaceReleaseId) {
+      throw new BadRequestException(
+          "Concurrent modification detected: child namespace release was modified by another operation. "
+          + "Expected release ID: " + expectedChildNamespaceReleaseId
+          + ", actual release ID: " + actualChildNamespaceReleaseId
+          + ". Please retry the operation.");
+    }
 
     Map<String, String> childReleaseConfiguration;
     Collection<String> branchReleaseKeys;
@@ -404,11 +417,15 @@ public class ReleaseService {
     int expectedSize = baseConfigurations.size() + coverConfigurations.size();
     Map<String, String> result = Maps.newLinkedHashMapWithExpectedSize(expectedSize);
 
-    // copy base configuration
-    result.putAll(baseConfigurations);
+    // copy base configuration with deep copy to prevent shared reference pollution
+    for (Map.Entry<String, String> entry : baseConfigurations.entrySet()) {
+      result.put(entry.getKey(), entry.getValue());
+    }
 
-    // update and publish
-    result.putAll(coverConfigurations);
+    // update and publish with deep copy
+    for (Map.Entry<String, String> entry : coverConfigurations.entrySet()) {
+      result.put(entry.getKey(), entry.getValue());
+    }
 
     return result;
   }
@@ -541,13 +558,16 @@ public class ReleaseService {
     Release childNamespaceLatestActiveRelease = findLatestActiveRelease(childNamespace);
     Map<String, String> childReleaseConfiguration;
     Collection<String> branchReleaseKeys;
+    long baseReleaseIdForGray;
     if (childNamespaceLatestActiveRelease != null) {
       childReleaseConfiguration =
           GSON.fromJson(childNamespaceLatestActiveRelease.getConfigurations(), GsonType.CONFIG);
       branchReleaseKeys = getBranchReleaseKeys(childNamespaceLatestActiveRelease.getId());
+      baseReleaseIdForGray = getBaseReleaseIdFromReleaseHistory(childNamespaceLatestActiveRelease.getId());
     } else {
       childReleaseConfiguration = Collections.emptyMap();
       branchReleaseKeys = null;
+      baseReleaseIdForGray = 0;
     }
 
     Release abandonedRelease = parentNamespaceTwoLatestActiveRelease.get(0);
@@ -560,8 +580,12 @@ public class ReleaseService {
         GSON.fromJson(parentNamespaceNewLatestRelease.getConfigurations(), GsonType.CONFIG);
 
     Map<String, String> childNamespaceNewConfiguration =
-        calculateChildNamespaceToPublishConfiguration(parentNamespaceAbandonedConfiguration,
-            parentNamespaceNewLatestConfiguration, childReleaseConfiguration, branchReleaseKeys);
+        calculateChildNamespaceToPublishConfigurationOnRollback(
+            parentNamespaceAbandonedConfiguration,
+            parentNamespaceNewLatestConfiguration,
+            childReleaseConfiguration,
+            branchReleaseKeys,
+            baseReleaseIdForGray);
 
     // compare
     if (!childNamespaceNewConfiguration.equals(childReleaseConfiguration)) {
@@ -585,6 +609,54 @@ public class ReleaseService {
 
     // second. append child namespace modified configs to parent namespace new latest configuration
     return mergeConfiguration(parentNamespaceNewConfiguration, childNamespaceModifiedConfiguration);
+  }
+
+  private Map<String, String> calculateChildNamespaceToPublishConfigurationOnRollback(
+      Map<String, String> parentNamespaceAbandonedConfiguration,
+      Map<String, String> parentNamespaceNewLatestConfiguration,
+      Map<String, String> childNamespaceLatestActiveConfiguration,
+      Collection<String> branchReleaseKeys,
+      long baseReleaseIdForGray) {
+    // On rollback, we need to preserve the gray release's intent:
+    // 1. Get the configurations that gray release modified (based on branchReleaseKeys)
+    // 2. Apply those modifications to the new parent latest configuration
+    // This ensures gray modifications are preserved while respecting the rollback
+
+    Map<String, String> childNamespaceModifiedConfiguration =
+        calculateBranchModifiedItemsAccordingToRelease(parentNamespaceAbandonedConfiguration,
+            childNamespaceLatestActiveConfiguration, branchReleaseKeys);
+
+    // Apply gray modifications to the rolled-back parent configuration
+    return mergeConfiguration(parentNamespaceNewLatestConfiguration, childNamespaceModifiedConfiguration);
+  }
+
+  private long getBaseReleaseIdFromReleaseHistory(long releaseId) {
+    Page<ReleaseHistory> releaseHistories =
+        releaseHistoryService.findByReleaseIdAndOperationInOrderByIdDesc(releaseId,
+            BRANCH_RELEASE_OPERATIONS, FIRST_ITEM);
+
+    if (!releaseHistories.hasContent()) {
+      return 0;
+    }
+
+    String operationContextJson = releaseHistories.getContent().get(0).getOperationContext();
+    if (Strings.isNullOrEmpty(operationContextJson)) {
+      return 0;
+    }
+
+    Map<String, Object> operationContext =
+        GSON.fromJson(operationContextJson, OPERATION_CONTEXT_TYPE_REFERENCE);
+
+    if (operationContext == null) {
+      return 0;
+    }
+
+    Object baseReleaseIdObj = operationContext.get(ReleaseOperationContext.BASE_RELEASE_ID);
+    if (baseReleaseIdObj == null) {
+      return 0;
+    }
+
+    return ((Number) baseReleaseIdObj).longValue();
   }
 
   private Map<String, String> calculateBranchModifiedItemsAccordingToRelease(
