@@ -54,24 +54,13 @@ public class CaseInsensitiveMultimapWrapper<V> {
   }
 
   public boolean put(String key, V value) {
-    boolean[] added = {false};
-    delegate.compute(normalizeKey(key), (k, set) -> {
-      if (set == null) {
-        set = setSupplier.get();
-      }
-      added[0] = set.add(value);
-      return set;
-    });
-    return added[0];
+    Set<V> set = delegate.computeIfAbsent(normalizeKey(key), k -> setSupplier.get());
+    return set.add(value);
   }
 
   public boolean remove(String key, V value) {
-    boolean[] removed = {false};
-    delegate.computeIfPresent(normalizeKey(key), (k, set) -> {
-      removed[0] = set.remove(value);
-      return set.isEmpty() ? null : set;
-    });
-    return removed[0];
+    Set<V> set = delegate.get(normalizeKey(key));
+    return set != null && set.remove(value);
   }
 
   public Set<V> get(String key) {

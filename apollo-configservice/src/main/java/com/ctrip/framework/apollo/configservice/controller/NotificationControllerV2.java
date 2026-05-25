@@ -169,25 +169,32 @@ public class NotificationControllerV2 implements ReleaseMessageListener {
     logger.debug("Listening {} from appId: {}, cluster: {}, namespace: {}, datacenter: {}",
         watchedKeys, appId, cluster, namespaces, dataCenter);
 
-    /**
-     * 2、check new release
-     */
-    List<ReleaseMessage> latestReleaseMessages =
-        releaseMessageService.findLatestReleaseMessagesGroupByMessages(watchedKeys);
+    try {
+      /**
+       * 2、check new release
+       */
+      List<ReleaseMessage> latestReleaseMessages =
+          releaseMessageService.findLatestReleaseMessagesGroupByMessages(watchedKeys);
 
-    /**
-     * Manually close the entity manager.
-     * Since for async request, Spring won't do so until the request is finished,
-     * which is unacceptable since we are doing long polling - means the db connection would be hold
-     * for a very long time
-     */
-    entityManagerUtil.closeEntityManager();
+      /**
+       * Manually close the entity manager.
+       * Since for async request, Spring won't do so until the request is finished,
+       * which is unacceptable since we are doing long polling - means the db connection would be hold
+       * for a very long time
+       */
+      entityManagerUtil.closeEntityManager();
 
-    List<ApolloConfigNotification> newNotifications = getApolloConfigNotifications(namespaces,
-        clientSideNotifications, watchedKeysMap, latestReleaseMessages);
+      List<ApolloConfigNotification> newNotifications = getApolloConfigNotifications(namespaces,
+          clientSideNotifications, watchedKeysMap, latestReleaseMessages);
 
-    if (!CollectionUtils.isEmpty(newNotifications)) {
-      deferredResultWrapper.setResult(newNotifications);
+      if (!CollectionUtils.isEmpty(newNotifications)) {
+        deferredResultWrapper.setResult(newNotifications);
+      }
+    } catch (Throwable ex) {
+      for (String key : watchedKeys) {
+        deferredResults.remove(key, deferredResultWrapper);
+      }
+      throw ex;
     }
 
     return deferredResultWrapper.getResult();
